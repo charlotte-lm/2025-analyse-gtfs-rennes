@@ -1,0 +1,744 @@
+---
+title: "Données GTFS : intervalle moyen entre passages de dessertes"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+lang: fr
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+	echo = TRUE,
+	message = FALSE,
+	warning = FALSE
+	
+)
+```
+
+
+## Objectifs
+
+Ce document propose une exploration et une analyse de l'offre théorique du réseau de transport en commun Star (organisé par Rennes Métropole et exploité par Keolis) à partir de données GTFS (General Transit Feed Specification). Elle sera restituée sous la forme d'une cartographie.
+
+L'objectif est de caractériser le niveau de service du réseau secondaire, c'est-à-dire hors lignes structurantes (métro et lignes Chronostar, les deux services de haut niveau du réseau), durant les périodes de pointe.
+
+L'analyse vise plus particulièrement les trajets domicile-travail sur le périmètre métropolitain, avec en perspective un indicateur principal : l'intervalle moyen théorique entre passages des dessertes.
+
+L'analyse consiste à mesurer l'intervalle moyen entre deux dessertes, c'est à dire entre deux passages d'un bus de la même ligne allant dans la même direction.
+
+Ces intervalles moyens par dessertes sont ensuite moyennés à l'arrêt physique, afin de comparer l'offre sur l'ensemble de son périmètre.
+
+
+---
+
+
+## Méthodologie
+
+Le traitement s'articule autour de trois grandes étapes :
+
+- exploration et sélection du périmètre
+- mesure de l'intervalle entre passages
+- synthèse et agrégation de l'indicateur
+
+
+### Exploration et sélection du périmètre
+
+**Sélection des lignes**  
+L'analyse s'intéresse au réseau métropolitain hors services à haut niveau (métro et Chronostar). La première étape consiste à identifier les offres cibles dans la table `routes`, en excluant aussi les offres spécifiques (transports scolaires par exemple).
+
+**Journée type et heures de pointe**  
+L'analyse cible particulièrement les déplacements quotidiens domicile-travail. Elle n'intégrera les données que d'une seule journée, qui doit être ouvrée et hors vacances scolaires. Les données ne seront étudiées que sur les périodes de pointe du matin et du soir.
+
+**Terminus exclus**  
+L'arrivée à un terminus ne donnant pas lieu à une montée, leurs intervalles de passages ne seront pas calculés.
+
+
+### Mesure de l'intervalle entre passages
+
+**Intervalle moyen plutôt que temps d'attente**  
+L'indicateur mesure l'intervalle moyen entre dessertes, plutôt qu'un temps d'attente à l'arrêt, l'arrivée à l'arrêt sur le réseau métropolitain ne pouvant pas être considérée comme aléatoire.
+
+En effet, comme le rappelle la synthèse de littérature scientifique sur la modélisation de l'attente aux arrêts ([*Transport Reviews*, 2020](https://www.tandfonline.com/doi/full/10.1080/01441647.2020.1806942), reprenant les travaux de Holroyd et Scraggs, 1966), la relation classique d'arrivée aléatoire (temps d'attente égal à la moitié de l'intervalle) ne s'applique qu'aux lignes très fréquentes (intervalle inférieur à 10-15 minutes), qui correspondent essentiellement aux lignes de métro et Chronostar sur le réseau étudié.
+
+Sur les lignes à fréquence plus espacée, les usagers planifient leur venue selon la fiche horaire : l'intervalle moyen entre passages mesure alors non pas une attente subie au hasard, mais le degré de souplesse horaire de la ligne. 
+
+**Seuil minimal de fréquence**  
+Mesurer un intervalle moyen implique de disposer d'un nombre suffisant de voyages sur les créneaux cible. Seules les lignes proposant une fréquence minimale seront sélectionnées. Le choix des créneaux horaires cible pourra être influencé par cet impératif.
+
+**Plusieurs opérations effectuées**  
+- déduplication des passages simultanés
+- calcul des intervalles avec `lead()` 
+- affectation aux créneaux 
+- neutralisation de l'intervalle du dernier passage de chaque créneau
+- filtre nombre minimal de passages par créneau
+
+
+### Agrégation et export
+
+L'analyse devant être restituée sous forme de cartographie, elle implique une agrégation à l'arrêt, puisque un même arrêt physique peut correspondre à plusieurs arrêts théoriques : 
+
+- la plupart des arrêts physiques ont au moins deux arrêts théoriques, un pour chaque direction ;
+- si plusieurs lignes desservent l'arrêt, leur arrêt théorique peut être différent
+
+Cela suppose de mesurer l'indicateur au niveau de l'arrêt physique. L'attribut `parent_station` n'étant pas renseigné dans les données GTFS du Star, c'est l'attribut `stop_name` qui fait l'objet de l'agrégation, après vérification de l'absence d'un même nom d'arrêt dans deux secteurs éloignés.
+
+
+---
+
+
+## Configuration et import des données
+
+### Packages
+
+```{r packages}
+library(dplyr)
+library(stringr)
+library(hms)
+library(sf)
+```
+
+
+### Téléchargement des fichiers
+
+Les fichiers sources ont été téléchargés le 15 novembre 2025 au format zip depuis la page du Star sur la plateforme gouvernementale [transport.data.gouv.fr](https://transport.data.gouv.fr/datasets/versions-des-horaires-theoriques-des-lignes-de-bus-et-de-metro-du-reseau-star-dans-les-formats-gtfs-et-netex-ainsi-que-les-urls-dacces-au-gtfs-rt-1) et déposés dans le dossier `data/gtfs` une fois décompressé.
+
+
+### Import des données
+
+```{r import-donnees}
+
+# fonction - liste .txt vers df
+import_files_txt <- function(dir) {
+  files <- list.files(path = dir, pattern = "\\.txt$") # liste fichiers du répertoire
+  for (i in seq_along(files)) { # boucle sur les fichiers
+    name <- sub("\\.txt$", "", files[i]) # récupération nom fichier sans `.txt`
+    df <- read.csv(paste0(dir, files[i]), fileEncoding = "UTF-8-BOM") # création df
+    assign(name, df, envir = .GlobalEnv) # chargement dans l'environnement
+  }
+}
+
+# import données
+import_files_txt("data/gtfs/")
+
+# suppression fichiers non utilisés
+rm(agency)
+rm(fare_attributes)
+
+# informations sur les données
+knitr::kable(feed_info, scientific = FALSE)
+```
+
+
+---
+
+
+## Exploration et sélection par ligne (`routes`)
+
+Identification des identifiants des lignes cibles.
+
+### Offres et nombre de lignes
+
+La table `routes` étudiée décrit les différentes lignes du réseau, qui portent deux identifiants uniques, `route_id`, `route_short_name`. L'attribut `route_desc` renseigne l'offre associée.
+
+
+**Nombre de lignes par offre** :
+
+```{r explo-offres-lignes}
+routes__explo <- routes %>% 
+  select(route_id, route_short_name, route_desc) %>% 
+  group_by(route_desc) %>% 
+  summarise(
+    nb_lignes_id = n_distinct(route_id),
+    nb_lignes_noms_courts = n_distinct(route_short_name, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+
+
+knitr::kable(
+  routes__explo, 
+  caption = paste0(n_distinct(routes__explo$route_desc), " offres identifiées")
+  )
+
+```
+
+### Sélection des lignes
+
+En plus du métro et de Chronostar (lignes structurantes), sont écartées les offres spécifiques ou marginales (`Transport scolaire`, `STAR de Nuit`, `Evènementiel`, `Spéciale`). Initialement sélectionnées, les offres `Express` et `Complémentaire` ont finalement été écartées car leurs créneaux étaient trop peu nombreux.
+
+Après vérification sur le [site du STAR](https://www.star.fr/se-deplacer), les catégories retenues regroupent les lignes des offres "Urbaine",  "Métropolitaine", "Intercommunale" et "Inter-quartiers".
+
+
+```{r selection-lignes-par-offre}
+routes__select <- routes %>% 
+  filter(route_desc %in% c(
+    "Urbaine", 
+    "Métropolitaine", 
+    "Intercommunale", 
+    "Inter-quartiers"
+    ))
+
+knitr::kable(
+  routes__select %>% select(route_id, route_short_name, route_long_name, route_desc),
+  caption = paste0(n_distinct(routes__select$route_id), " lignes sélectionnées"))
+```
+
+
+---
+
+
+## Exploration et sélection par service (`calendar$service_id` et `trips$service_id`)
+
+### Sélection des services (`service_id`) dans `calendar`
+
+La table `calendar` décrit les différents services de la période étudiée. Elle comprend les champs `service_id`, des champs de date de début et de fin (`start_date` et `end_date`) et un champ par jour de la semaine (`monday`, `tuesday`, etc).
+
+Afin d'étudier l'offre durant un jour ouvré type, les horaires d'une seule journée seront étudiés, ceux du mardi 18 novembre 2025 (le mardi est la journée la moins télétravaillée selon une étude de Deskare, développeur de logiciel de travail à distance).
+
+**Informations sur le calendrier**
+```{r verif-calendar-dates}
+knitr::kable(calendar_dates)
+```
+
+
+**Informations sur les services à la date cible**
+```{r selection-calendar}
+calendar__select <- calendar %>% 
+  filter(
+    start_date <= 20251118,
+    end_date >= 20251118,
+    tuesday == 1
+  )
+knitr::kable(calendar__select)
+```
+
+### Exploration des voyages (`service_id`) dans `trips` avec filtre sur `calendar__select`
+
+La table `trips` compte une entité pour chaque voyage effectué. Il comprend notamment les champs `trip_id`, `service_id`, `route_id` et `direction_id`.
+
+**Nombre de lignes (`route_id`) et de voyages (`trip_id`) par service cible**
+
+```{r explo-services}
+services__explo <- trips %>% 
+  select(service_id, route_id, trip_id) %>%
+  filter(
+    service_id %in% calendar__select$service_id, # filtre du service sur `calendar__select`
+    route_id %in% routes__select$route_id) %>% # filtre des lignes sur `routes__select`
+  group_by(service_id) %>%
+  summarise(
+    nb_routes = n_distinct(route_id), # nombre de lignes en circulation par service
+    nb_trips = n_distinct(trip_id), # nombre de voyages par service
+    .groups = "drop"
+  )
+
+knitr::kable(services__explo)
+```
+
+Dans les données étudiées, le service "expl-12_MARDI" représente 41 lignes pour 2651 voyages. Il est vraisemblablement le service normal du mardi 18 novembre. Le service "prog-00000000040" compte une ligne pour 24 voyages, correspondant à un cas particulier.
+
+**Identification des lignes des services particuliers**
+
+```{r verif-lignes-services-particuliers}
+knitr::kable(trips %>%
+               filter(
+                 route_id %in% routes__select$route_id, # filtre des lignes sur `routes__select`
+                 service_id == "prog-00000000040" # filtre sur le service particulier
+                 ) %>%
+               inner_join(
+                 routes %>%
+                   select(route_id, route_short_name, route_desc),
+                 by = "route_id"
+                 ) %>%
+               distinct(route_id, route_short_name, route_desc)
+             )
+```
+
+Après vérification sur le site internet du Star, la ligne 510 est une ligne régulière (https://www.star.fr/reseau-star/bus-metro/ligne/510). Vu le nombre de voyages qu'elle représente durant la journée d'étude, elle est conservée dans l'analyse.
+
+
+### Sélection des voyages cibles dans `trips`
+
+```{r selection-trips}
+trips__select <- trips %>% 
+  filter(
+    route_id %in% routes__select$route_id, # filtre des lignes sur `routes__select`
+    service_id %in% services__explo$service_id # filtre sur les services de la journée cible
+  )
+```
+
+
+---
+
+
+## Calcul d'intervalle et sélection selon les créneaux et la fréquence dans `stop_times`
+
+La table `stop_times` décrit l'ensemble des horaires de l'ensemble des voyages. Elle comprend notamment les champs `trip_id`, `stop_id`, `stop_sequence` et `shape_dist_traveled`. Les heures d'arrivée et de départ `arrival_time` et `departure_time` sont exprimées au format HH:MM:SS (character). Seule l'heure d'arrivée (`arrival_time`) sera utilisée dans le calcul des intervalles, les écarts avec departure_time étant négligeables.
+
+### Préparation de `stop_times` : filtre sur voyages cibles, conversion en secondes, jointure direction et ligne
+
+Plusieurs opérations sont effectuées pour optimiser les traitements et préparer l'analyse : 
+
+* filtre de la table `stop_times` sur les `trip_id` cibles 
+* conversion de l'heure d'arrivée à l'arrêt théorique (`arrival_time`) en secondes
+* jointure `trips$direction_id` sur `stop_times`
+
+```{r prepa-stoptimes}
+stop_times__prepa <- stop_times %>% 
+  # filtre sur `trips__select`
+  filter(trip_id %in% trips__select$trip_id) %>% 
+  # conversion de l'heure d'arrivée HMS vers secondes
+  mutate(
+    arrival_time__sec = 
+      as.numeric(str_sub(arrival_time, 1, 2)) * 3600 +
+      as.numeric(str_sub(arrival_time, 4, 5)) * 60 +
+      as.numeric(str_sub(arrival_time, 7, 8))
+    ) %>% 
+  # jointure direction_id et route_id
+  inner_join(
+    trips__select %>% 
+      select(trip_id, direction_id, route_id), 
+    by = c("trip_id")
+  ) %>% 
+  # jointure route_short_name et route_desc
+  inner_join(
+    routes__select %>% 
+      select(route_id, route_short_name, route_desc),
+    by = c("route_id")
+  )
+```
+
+**Horaires minimum et maximum de `stop_times__prepa`**
+
+```{r verif-stoptimes}
+knitr::kable(stop_times__prepa %>%
+               summarise(
+                 min_sec = min(arrival_time__sec, na.rm = TRUE),
+                 max_sec = max(arrival_time__sec, na.rm = TRUE),
+                 min_hms = as_hms(min_sec),
+                 max_hms = as_hms(max_sec),
+                 nb_format_inattendu = sum(!str_detect(arrival_time, "^\\d{2}:\\d{2}:\\d{2}$"), na.rm = TRUE),
+                 nb_na = sum(is.na(stop_times__prepa$arrival_time)),
+                 nb_passages_double = n() - n_distinct(route_short_name, trip_id, stop_id)
+                 )
+             )
+```
+
+### Calcul des intervalles et exclusion terminus
+
+Les intervalles sont calculés pour toutes les dessertes, c'est à dire chaque combinaison arret-ligne-sens (`stop_id`-`route-id`-`direction-id`), sauf dans deux cas : 
+- les arrivées en terminus (pas de montée de voyageurs)
+- les passages simultanés (deux bus de la même ligne avec arrêts, horaires et direction identiques)
+
+```{r stoptimes-calcul-intervalles}
+stop_times__prepa <- stop_times__prepa %>% 
+  # exclusion des terminus
+  group_by(trip_id) %>%
+  filter(stop_sequence < max(stop_sequence)) %>%
+  ungroup() %>%
+  # doublons (passages simultanés) supprimés
+  distinct(route_id, direction_id, stop_id, arrival_time__sec, .keep_all = TRUE) %>%
+  # calcul des intervalles par ligne x sens x arrêt
+  group_by(route_id, route_short_name, route_desc, direction_id, stop_id) %>%
+  arrange(arrival_time__sec, trip_id, .by_group = TRUE) %>% # tri par horaire puis trip_id
+  mutate(
+    arrivee_suivante__sec = lead(arrival_time__sec), # récupération horaire passage suivant
+    intervalle_sec = arrivee_suivante__sec - arrival_time__sec, # calcul intervalle
+    intervalle_min = intervalle_sec / 60 # conversion en minutes
+  ) %>%
+  ungroup()
+```
+
+
+### Exploration et sélection selon les créneaux
+
+#### Définition des créneaux
+
+Selon les résultats de l'[Enquête Ménages-Déplacements en Ille-et-Vilaine (Audiar / Rennes Métropole, 2019, p. 18-19)](https://bretagne-environnement.fr/sites/default/files/imports/synthese_emd-2018_web.pdf), les déplacements liés au travail et aux études comptent deux créneaux de pointe : 7h-9h et 16h-19h.
+
+Afin d'intégrer les passages juste avant et juste après ces horaires, l'analyse portera sur ces créneaux, augmentés d'une heure (une demi-heure avant et une demi-heure après), soit 6h30-9h30 pour le matin et 15h30-19h30 pour le soir.
+
+
+```{r variables-creneaux-debut-fin}
+
+# marge de temps des créneaux
+temps_supp <- .5 * 3600
+
+# créneaux domicile-travail cible en secondes depuis minuit
+matin_debut <- 7 * 3600 - temps_supp
+matin_fin <- 9 * 3600 + temps_supp
+soir_debut <- 16 * 3600 - temps_supp
+soir_fin <- 19 * 3600 + temps_supp
+```
+
+
+#### Ajout de l'attribut créneau dans la table `stop_times__prepa`
+
+```{r stoptimes-ajout-attribut-creneau}
+stop_times__prepa <- stop_times__prepa %>% 
+  # renseignement de l'attribut créneau
+  mutate(
+    creneau = case_when(
+      arrival_time__sec >= matin_debut & arrival_time__sec < matin_fin ~ "matin",
+      arrival_time__sec >= soir_debut  & arrival_time__sec < soir_fin  ~ "soir",
+      .default = "hors_creneau_cible"
+      )
+  )
+```
+
+#### Intervalle du dernier passage de la desserte exclu 
+
+Le dernier passage de chaque créneau n'a pas d'intervalle retenu, son passage suivant étant hors créneau.
+
+```{r stoptimes-dernier-passage}
+stop_times__prepa <-stop_times__prepa %>%
+  group_by(route_id, direction_id, stop_id, creneau) %>%
+  mutate(
+    dernier_passage = arrival_time__sec == max(arrival_time__sec), # verification si dernier passage
+    intervalle_sec = if_else(dernier_passage & creneau != "hors_creneau_cible", # si `dernier_passage`, valeur = NA 
+                             NA_real_, intervalle_sec),
+    intervalle_min = intervalle_sec / 60 # application de la règle à `intervalle_min`
+  ) %>%
+  ungroup() %>%
+  select(-dernier_passage)
+  
+```
+
+### Sélection selon un nombre minimal de passages
+
+Afin d'assurer la cohérence statistique de l'analyse, tout en couvrant l'ensemble du périmètre étudié, le calcul d'un intervalle moyen implique une succession régulière de passages sur la période étudiée, et donc de fixer un seuil. Il est considéré qu'un voyageur ne peut prendre qu'une seule ligne dans une seule direction pour se rendre à destination. Ce seuil est donc fixé pour les passages pour la combinaison `stop_id`-`route_id`-`direction_id`.
+
+Fixer ce seuil permet aussi d'harmoniser les sélections du soir et du matin, les deux créneaux n'ayant pas la même durée. Ce seuil est fixé à 1 passage par heure par créneau, soit 3 passages sur 3h le matin et 4 passages sur 4h le soir.
+
+
+#### Répartition des arrêts-lignes-sens selon le nombre de passages
+
+- **matin**
+```{r verif-nb-passages-matin}
+# passages sur le créneau du matin 
+dessertes_nb_passages_matin <- stop_times__prepa %>%
+  filter(creneau == "matin") %>%
+  group_by(route_id, route_short_name, direction_id, stop_id) %>%
+  summarise(nb_passages = n(), .groups = "drop")
+
+
+# répartition selon le nombre de passages observés
+dessertes_nb_passages_matin_repartition <- dessertes_nb_passages_matin %>%
+  count(nb_passages, name = "nb_arrets_ligne_sens") %>%
+  arrange(nb_passages)
+
+knitr::kable(
+  dessertes_nb_passages_matin_repartition,
+  caption = "Nombre d'arrêts-ligne-sens selon le nombre de passages (matin)"
+)
+```
+
+
+- **soir**
+
+```{r verif-nb-passages-soir}
+# passages sur le créneau du soir
+dessertes_nb_passages_soir <- stop_times__prepa %>%
+  filter(creneau == "soir") %>%
+  group_by(route_id, route_short_name, direction_id, stop_id) %>%
+  summarise(nb_passages = n(), .groups = "drop")
+
+# répartition selon le nombre de passages observés
+dessertes_nb_passages_soir_repartition <- dessertes_nb_passages_soir %>%
+  count(nb_passages, name = "nb_arrets_ligne_sens") %>%
+  arrange(nb_passages)
+
+knitr::kable(
+  dessertes_nb_passages_soir_repartition,
+  caption = "Nombre d'arrêts-ligne-sens selon le nombre de passages (soir)"
+  )
+```
+
+Sur l'ensemble des combinaisons ligne-sens-arrêt observés, 37 sur 1 560 seront écartées le matin (2,4 % avec moins de 3 passages) et 44 sur 1 559 le soir (2,8 % avec moins de 4 passages)
+
+#### Sélection des combinaisons `stop_id`-`route_id`-`direction_id` avec seuil minimal valide
+
+```{r selection-combi-stopid-direction-route}
+# arrêts éligibles par créneau
+dessertes_select_matin <- dessertes_nb_passages_matin %>%
+  filter(nb_passages >= 3) # (seuil >= 3 passages)
+
+dessertes_select_soir <- dessertes_nb_passages_soir %>%
+  filter(nb_passages >= 4) #  (seuil >= 4 passages)
+```
+
+
+#### Sélection finale dans `stop_times`
+
+```{r selection-finale-stoptimes}
+# filtre sur les dessertes éligibles par créneau
+stop_times__select_matin <- stop_times__prepa %>%
+  filter(creneau == "matin") %>%
+  inner_join(
+    dessertes_select_matin,
+    by = c("route_id", "route_short_name", "direction_id", "stop_id")
+  )
+
+stop_times__select_soir <- stop_times__prepa %>%
+  filter(creneau == "soir") %>%
+  inner_join(
+    dessertes_select_soir,
+    by = c("route_id", "route_short_name", "direction_id", "stop_id")
+  )
+
+# fusion des deux sélections dans une table unique
+stop_times__select <- bind_rows(
+  stop_times__select_matin,
+  stop_times__select_soir
+)
+```
+
+
+### Mise à jour de la sélection des lignes
+
+```{r selection-lignes-maj-horaires-cibles}
+cat("Nombre de lignes sélectionnées avant le filtre sur les horaires : ", nrow(routes__select), "\n")
+
+routes__select <- routes__select %>%
+  filter(route_id %in% stop_times__select$route_id)
+
+cat("Nombre de lignes sélectionnées après : ", nrow(routes__select), "\n")
+knitr::kable(routes__select)
+
+knitr::kable(routes %>%
+  filter(
+    route_desc %in% c("Urbaine", "Métropolitaine", "Intercommunale", "Inter-quartiers"),
+    !route_id %in% routes__select$route_id
+  ) %>%
+  select(route_id, route_short_name, route_long_name, route_desc),
+  caption = "Routes exclues après sélection finale"
+  )
+```
+
+
+Le filtre sur les créneaux et le seuil minimal de passages a écarté une ligne de l'analyse.
+
+---
+
+
+## Agrégation et résumé  
+
+Dans le but de proposer une lecture cartographique (cf [Méthodologie](#methodologie)), il s'agit de regrouper les arrêts d'un même secteur selon un identifiant commun. Le champ `parent_station` n'étant pas renseigné, le `stop_name` est utilisé. Deux arrêts pouvant porter le même nom mais être situés à deux endroits très éloignés, son utilisation fait d'abord l'objet d'une vérification de la distance maximale entre deux arrêts `stop_id` portant le même nom `stop_name`.
+
+
+### Vérification de la distance maximale entre mêmes `stop_name` 
+
+```{r verif-stop_names}
+# Conversion df vers sf
+stops__sf <- stops %>%
+  distinct(stop_id, stop_name, stop_lon, stop_lat) %>%
+  mutate(stop_name = str_squish(stop_name)) %>%
+  filter(!is.na(stop_lon) & !is.na(stop_lat)) %>% 
+  st_as_sf(coords = c("stop_lon", "stop_lat"), crs = 4326) %>%
+  st_transform(2154) # projection métrique (Lambert 93)
+
+# Calcul distance max entre deux points portant le même nom
+stops__sf_verif_homonymes <- stops__sf %>%
+  group_by(stop_name) %>%
+  filter(n() > 1) %>%
+  summarise(
+    nb_stop_ids = n(),
+    dist_max_m = round(max(as.numeric(st_distance(geometry))), 1),
+    .groups = "drop"
+  ) %>%
+  st_drop_geometry() %>%
+  arrange(desc(dist_max_m))
+
+# Affichage des stops avec une distance supérieure à 300 mètres
+knitr::kable(
+  stops__sf_verif_homonymes %>%
+  filter(dist_max_m > 300)
+)
+```
+
+Les écarts entre identifiants d'un même nom d'arrêt restent dans des distances raisonnables au regard des lieux concernés (423 mètres maximum, pour un parc expo) et sont considérés comme cohérents avec un même arrêt.
+
+
+### Agrégation par nom d'arrêt `stop_name`
+
+L'agrégation produit un indicateur principal, l'intervalle moyen entre passages d'une même desserte à l'arrêt physique (`stop_name`). Chaque desserte pèse autant quel que soit son nombre de passages.
+
+L'agrégation étant effectuée par arrêt, les intervalles moyens sont théoriques puisqu'ils ne correspondent pas à l'intervalle chronologique réel entre deux bus quelconques si plusieurs lignes passent en alternance sur un même point d'arrêt. L'agrégation produit ici un résumé des intervalles propres à chaque ligne-sens-arrêt regroupés par nom d'arrêt.
+
+```{r agregation-stop-name}
+# Intervalle moyen par créneau x ligne x sens x arrêt théorique (stop_id)
+dessertes_intervalles <- stop_times__select %>%
+  group_by(creneau, route_id, route_short_name, direction_id, stop_id, nb_passages) %>%
+  summarise(
+    intervalle_moy_sec = mean(intervalle_sec, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    stops %>% select(stop_id, stop_name),
+    by = "stop_id"
+  )
+
+
+# Moyenne des intervalles moyens des dessertes rattachées à l'arrêt (stop_name)
+stops_intervalles <- dessertes_intervalles %>%
+  mutate(stop_name = str_squish(stop_name)) %>% 
+  group_by(stop_name) %>%
+  summarise(
+    nb_lignes = n_distinct(route_id),
+    nb_dessertes_creneaux = n(),
+    intervalle_moy_min = round(mean(intervalle_moy_sec, na.rm = TRUE) / 60, 1),
+    .groups = "drop"
+  )
+```
+
+
+
+### Résumé des intervalles du périmètre
+
+Le bilan porte sur les intervalles bruts à l'échelle de tout le périmètre.
+
+```{r bilan-dessertes}
+bilan_dessertes <- stop_times__select %>%
+  filter(!is.na(intervalle_min)) %>%
+  summarise(
+    nb_lignes      = n_distinct(route_id),
+    nb_routes_dir  = n_distinct(paste(route_id, direction_id, sep = "_")),
+    nb_arrets      = n_distinct(stop_id),
+    nb_intervalles = n(),
+    min_min        = round(min(intervalle_min), 1),
+    med_min        = round(median(intervalle_min), 1),
+    moy_min        = round(mean(intervalle_min), 1),
+    max_min        = round(max(intervalle_min), 1)
+  )
+
+
+knitr::kable(bilan_dessertes, caption = "Bilan des intervalles sur l'ensemble des dessertes retenues")
+```
+
+
+Intervalle moyen par arrêt physique à l'échelle de tout le périmètre.
+
+```{r intervalle-moyen-arret}
+cat("Moyenne des intervalles de `stops_intervalles` : ", round(mean(stops_intervalles$intervalle_moy_min), 1), " minutes.")
+```
+
+---
+
+
+## Préparation et export des couches géographiques
+
+### Point moyen des `stop_id` de chaque `stop_name`, avec colonne indiquant si c'est un arrêt cible
+
+```{r prepa-geo-stops}
+stops__sf_stop_names <- stops__sf %>%
+  filter(!is.na(stop_name)) %>%
+  group_by(stop_name) %>%
+  summarise(
+    nb_stop_ids_total = n_distinct(stop_id),
+    geometry = st_combine(geometry) %>% st_centroid(),
+    .groups = "drop"
+  ) %>%
+  left_join(
+    stops_intervalles, 
+    by = "stop_name"
+    ) %>%
+  mutate(
+    arret_cible = !is.na(nb_dessertes_creneaux)
+  )
+```
+
+### Tracés des lignes cibles
+
+```{r prepa-geo-lignes}
+routes_id__cibles <- stop_times__select %>%
+  filter(!is.na(intervalle_min)) %>%
+  distinct(route_id, route_short_name, route_desc)
+
+shapes__cibles <- trips %>%
+  semi_join(routes_id__cibles, by = "route_id") %>%
+  filter(
+    !is.na(shape_id),
+    shape_id != "") %>%
+  distinct(
+    route_id, 
+    shape_id
+    ) %>%
+  left_join(routes_id__cibles, by = "route_id")
+
+shapes__cibles_sf <- shapes %>%
+  semi_join(shapes__cibles, by = "shape_id") %>%
+  filter(!is.na(shape_pt_lon), !is.na(shape_pt_lat)) %>%
+  arrange(shape_id, shape_pt_sequence) %>%
+  st_as_sf(coords = c("shape_pt_lon", "shape_pt_lat"), crs = 4326) %>%
+  st_transform(2154) %>%
+  group_by(shape_id) %>%
+  filter(n() >= 2) %>%
+  summarise(do_union = FALSE) %>%
+  st_cast("MULTILINESTRING") %>%
+  ungroup() %>%
+  left_join(shapes__cibles, by = "shape_id")
+```
+
+
+### Export en gpkg
+
+```{r export-gpkg}
+fichier_gpkg <- "res/star_intervalles_2154.gpkg"
+
+dir.create(dirname(fichier_gpkg), showWarnings = FALSE, recursive = TRUE)
+
+st_write(
+  stops__sf_stop_names,
+  dsn = fichier_gpkg,
+  layer = "stops_agreges",
+  delete_dsn = TRUE,
+  quiet = TRUE
+)
+
+st_write(
+  shapes__cibles_sf,
+  dsn = fichier_gpkg,
+  layer = "shapes_cibles",
+  append = TRUE,
+  quiet = TRUE
+)
+```
+
+## Limites et perspectives
+
+Cette analyse repose sur l'offre théorique issue des fichiers GTFS du réseau STAR pour une journée type. Elle comporte plusieurs limites :
+
+- **Offre programmée vs exploitation réelle** : les intervalles mesurés reflètent l'horaire planifié, sans intégrer les aléas de circulation, le trafic en heure de pointe, les éventuelles perturbations, ni de pondération au regard des enquêtes de fréquentation
+
+- **Lecture intra-ligne plutôt que chronologique inter-lignes** : l'agrégation par `stop_name` résume des intervalles calculés à l'intérieur de chaque couple ligne, sens et point d'arrêt. Elle ne restitue donc pas l'intervalle chronologique réel entre deux bus de lignes différentes passant successivement à un même pôle, ni la prise en compte des correspondances. Les créneaux du matin et du soir sont regroupés à l'arrêt, une ligne présente aux deux comptant deux fois
+
+- **Paramétrage** : le choix des créneaux, du seuil minimal de voyages en circulation ou du regroupement par `stop_name` oriente directement le périmètre retenu et les indicateurs produits. Les dessertes à faible fréquence reposent ainsi sur peu d'intervalles : le dernier passage de chaque créneau n'en porte pas, ce qui ramène un seuil de 3 passages à 2 intervalles le matin (4 passages à 3 le soir).
+
+Les couches géographiques exportées (`stops_agreges` et `shapes_cibles` en projection Lambert 93, `EPSG:2154`) seront utilisées pour être cartographiées dans QGIS.
+
+## Documentation 
+
+* Référence de General Transit Feed Specification, gtfs.org
+  <https://gtfs.org/fr/documentation/schedule/reference/>
+
+* Les déplacements en périphérie du Cœur de métropole rennais, Audiar, février 2021  
+  <https://www.audiar.org/wp-content/uploads/2024/01/emd_deplacements-peripherie-coeur-de-metropole-rennais_web.pdf>  
+  
+* Enquête « Fréquence + » 2023, Les pratiques de déplacement des habitants depuis 2018, Cerema et Audiar, août 2025
+  <https://www.cerema.fr/sites/default/files/inline-files/enquete-frequence-2023_web.pdf>
+
+* Enquête Ménages-Déplacements (EMD) en Ille-et-Vilaine 2018, Audiar, Rennes Métropole et Cerema, février 2019
+  <https://bretagne-environnement.fr/sites/default/files/imports/synthese_emd-2018_web.pdf>
+
+* Les enquêtes mobilités certifiées Cerema (EMC2) : Principes méthodologiques, Cerema, 2024
+  <https://doc.cerema.fr/Default/doc/SYRACUSE/600977>
+
+* Waiting time and headway modelling for urban transit systems (Transport Reviews, 2020)
+  <https://www.tandfonline.com/doi/full/10.1080/01441647.2020.1806942>
+  
+* Télétravail : moins d’un salarié sur deux présent au bureau en moyenne, Deskare, octobre 2025
+  <https://www.deskare.io/blog/teletravail-moins-dun-salarie-sur-deux-present-au-bureau-en-moyenne-et-moins-dun-sur-trois-le-vendredi>
+  
+* Calendrier des vacances scolaires 2025-2026 en France métropolitaine, Franceinfo, mis à jour en novembre 2026
+  <https://www.franceinfo.fr/societe/education/scolarite/calendrier-des-vacances-scolaires/calendrier-2025-2026-en-france-metropolitaine.html>
+  
